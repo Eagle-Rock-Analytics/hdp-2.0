@@ -252,6 +252,31 @@ def test_build_dataset_units_attrs():
     assert ds["sfcWind"].attrs["units"] == "m s-1"
 
 
+def test_build_dataset_none_when_no_observations():
+    """Remark-only METARs (all obs null) must not produce a clean slice."""
+    obs_cols = [
+        "temperature",
+        "dew_point_temperature",
+        "wind_speed",
+        "wind_direction",
+        "precipitation",
+        "sea_level_pressure",
+        "station_level_pressure",
+        "relative_humidity",
+    ]
+    empty = dict.fromkeys(obs_cols) | {f"{c}_Quality_Code": None for c in obs_cols}
+    data = _parse_ghcnh_df(
+        _make_ghcnh_df(
+            [
+                {"DATE": "2026-11-05T16:47:00Z", **empty},
+                {"DATE": "2026-11-05T17:47:00Z", **empty},
+            ]
+        )
+    )
+    ds = _build_dataset(data, "ASOSAWOS_72292800369", "KNXF", "12-08-2026, 00:00:00")
+    assert ds is None
+
+
 def test_build_dataset_none_on_empty():
     data = {
         k: []

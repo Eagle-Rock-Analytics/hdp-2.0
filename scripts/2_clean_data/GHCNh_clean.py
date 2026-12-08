@@ -257,7 +257,9 @@ def _build_dataset(
     """Convert the HDP variable dict to an xarray Dataset.
 
     Applies unit conversions, sets variable attributes, sets coordinates,
-    and drops all-NaN variables.  Returns ``None`` if ``data`` is empty.
+    and drops all-NaN variables.  Returns ``None`` if ``data`` is empty or
+    if no observation variable has a valid value (e.g. remark-only METARs
+    from a station with failed sensors).
     """
     df = pd.DataFrame(data)
     if df.empty:
@@ -337,6 +339,10 @@ def _build_dataset(
             pass
     if keys_to_drop:
         ds = ds.drop_vars(keys_to_drop)
+
+    obs_vars = [hdp_var for _, hdp_var, _ in _VARIABLE_MAP if hdp_var in ds]
+    if not obs_vars:
+        return None
 
     # ---- reorder variables ----
     desired_order = ["ps", "tas", "tdps", "pr", "hurs", "sfcWind", "sfcWind_dir"]
@@ -554,7 +560,7 @@ def clean_ghcnh(
             # Build xarray Dataset
             ds = _build_dataset(data, station_id, station_name, timestamp)
             if ds is None:
-                print(f"  No data to save for {station_id}.")
+                print(f"  No observation data to save for {station_id}, skipping.")
                 continue
 
             # Write to S3
