@@ -7,12 +7,15 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import pytest
+import xarray as xr
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "2_clean_data"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from GHCNh_clean import (
+    _baseline_last_time,
     _build_dataset,
+    _filter_append_rows,
     _keys_from_year,
     _parse_ghcnh_df,
     _safe_float,
@@ -313,8 +316,66 @@ def test_build_dataset_none_on_empty():
 # ---------------------------------------------------------------------------
 
 
-def test_parse_and_filter_append_boundary():
-    """Only rows at or after the append boundary should be kept."""
+def test_baseline_last_time_reads_publish_path(monkeypatch):
+    """Read the baseline zarr from the configured publish bucket and prefix."""
+    import GHCNh_clean
+
+    times = pd.date_range("2025-01-01", periods=2, freq="h")
+    ds = xr.Dataset({"tas": ("time", np.ones(len(times)))}, coords={"time": times})
+    urls = []
+
+    class FakeS3FileSystem:
+        def exists(self, url):
+            return True
+
+    monkeypatch.setattr(GHCNh_clean, "PUBLISH_BUCKET", "publish-bucket")
+    monkeypatch.setattr(GHCNh_clean, "PUBLISH_PREFIX", "published")
+    monkeypatch.setattr(GHCNh_clean.s3fs, "S3FileSystem", FakeS3FileSystem)
+    monkeypatch.setattr(GHCNh_clean.xr, "open_zarr", lambda url: urls.append(url) or ds)
+
+    result = _baseline_last_time("ASOSAWOS_72630014733")
+
+    assert result == times[-1].to_pydatetime()
+    assert urls == ["s3://publish-bucket/published/ASOSAWOS/ASOSAWOS_72630014733.zarr"]
+
+
+def test_baseline_last_time_returns_none_when_zarr_is_missing(monkeypatch):
+    """A missing baseline triggers a first-time full clean."""
+    import GHCNh_clean
+
+    class FakeS3FileSystem:
+        def exists(self, url):
+            return False
+
+    def unexpected_open(url):
+        pytest.fail(f"Opened missing baseline: {url}")
+
+    monkeypatch.setattr(GHCNh_clean.s3fs, "S3FileSystem", FakeS3FileSystem)
+    monkeypatch.setattr(GHCNh_clean.xr, "open_zarr", unexpected_open)
+
+    assert _baseline_last_time("ASOSAWOS_72630014733") is None
+
+
+def test_baseline_last_time_propagates_read_errors(monkeypatch):
+    """An unreadable existing baseline must not trigger a full clean."""
+    import GHCNh_clean
+
+    class FakeS3FileSystem:
+        def exists(self, url):
+            return True
+
+    def failed_open(url):
+        raise OSError("baseline read failed")
+
+    monkeypatch.setattr(GHCNh_clean.s3fs, "S3FileSystem", FakeS3FileSystem)
+    monkeypatch.setattr(GHCNh_clean.xr, "open_zarr", failed_open)
+
+    with pytest.raises(OSError, match="baseline read failed"):
+        _baseline_last_time("ASOSAWOS_72630014733")
+
+
+def test_filter_append_rows_excludes_baseline_timestamp():
+    """Baseline mode keeps only rows strictly after the last published hour."""
     df = _make_ghcnh_df(
         [
             {"DATE": "2025-10-01T11:56:00Z", "temperature": 10.0},
@@ -324,8 +385,24 @@ def test_parse_and_filter_append_boundary():
     )
     data = _parse_ghcnh_df(df)
     T = datetime(2025, 10, 1, 12, 0, 0)
-    T_floor = pd.Timestamp(T).floor("h").to_pydatetime()
-    idx = [i for i, t in enumerate(data["time"]) if t >= T_floor]
-    filtered = {k: [v[i] for i in idx] for k, v in data.items()}
-    assert len(filtered["time"]) == 2
-    assert all(t >= datetime(2025, 10, 1, 12, 0, 0) for t in filtered["time"])
+    filtered = _filter_append_rows(data, T, include_boundary=False)
+    assert filtered["time"] == [datetime(2025, 10, 1, 13, 0, 0)]
+
+
+def test_filter_append_rows_keeps_explicit_start_date_boundary():
+    """Explicit append dates keep the boundary hour, as before."""
+    df = _make_ghcnh_df(
+        [
+            {"DATE": "2025-10-01T11:56:00Z", "temperature": 10.0},
+            {"DATE": "2025-10-01T12:56:00Z", "temperature": 20.0},
+            {"DATE": "2025-10-01T13:56:00Z", "temperature": 25.0},
+        ]
+    )
+    data = _parse_ghcnh_df(df)
+    filtered = _filter_append_rows(
+        data, datetime(2025, 10, 1, 12, 0, 0), include_boundary=True
+    )
+    assert filtered["time"] == [
+        datetime(2025, 10, 1, 12, 0, 0),
+        datetime(2025, 10, 1, 13, 0, 0),
+    ]

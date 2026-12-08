@@ -59,6 +59,7 @@ from io import StringIO
 import boto3
 import numpy as np
 import pandas as pd
+import s3fs
 import xarray as xr
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
@@ -67,9 +68,9 @@ from paths import (
     BUCKET_NAME,
     CLEAN_APPEND,
     CLEAN_WX,
-    MERGE_WX,
+    PUBLISH_BUCKET,
+    PUBLISH_PREFIX,
     RAW_WX,
-    SOURCE_BUCKET,
 )
 from stage_exit_codes import StageExit
 
@@ -158,17 +159,29 @@ def _read_parquet_from_s3(bucket: str, key: str) -> pd.DataFrame:
 def _baseline_last_time(station_id: str) -> datetime | None:
     """Return the last time coordinate from the published baseline zarr.
 
-    Returns ``None`` if the zarr does not exist or has no time data, which
-    causes the caller to fall back to a full-record clean.
+    Returns ``None`` if the zarr does not exist or has no time data. Errors
+    while reading an existing zarr are raised to prevent a full-record clean.
     """
-    zarr_url = f"s3://{SOURCE_BUCKET}/{MERGE_WX}/ASOSAWOS/{station_id}.zarr"
-    try:
-        ds = xr.open_zarr(zarr_url)
-        last = pd.Timestamp(ds.time.values[-1]).to_pydatetime()
-        ds.close()
-        return last
-    except Exception:
+    zarr_url = f"s3://{PUBLISH_BUCKET}/{PUBLISH_PREFIX}/ASOSAWOS/{station_id}.zarr"
+    if not s3fs.S3FileSystem().exists(zarr_url):
         return None
+    ds = xr.open_zarr(zarr_url)
+    try:
+        if "time" not in ds or ds.time.size == 0:
+            return None
+        return pd.Timestamp(ds.time.values[-1]).to_pydatetime()
+    finally:
+        ds.close()
+
+
+def _filter_append_rows(data: dict, boundary: datetime, include_boundary: bool) -> dict:
+    """Keep parsed rows at or after an explicit date, or after a baseline time."""
+    boundary = pd.Timestamp(boundary).floor("h").to_pydatetime()
+    if include_boundary:
+        indices = [i for i, t in enumerate(data["time"]) if t >= boundary]
+    else:
+        indices = [i for i, t in enumerate(data["time"]) if t > boundary]
+    return {key: [values[i] for i in indices] for key, values in data.items()}
 
 
 # ---------------------------------------------------------------------------
@@ -534,15 +547,15 @@ def clean_ghcnh(
 
             # Append mode: filter rows to only those after boundary T
             if append and T is not None:
-                T_floor = pd.Timestamp(T).floor("h").to_pydatetime()
-                idx = [i for i, t in enumerate(data["time"]) if t >= T_floor]
-                if not idx:
+                data = _filter_append_rows(
+                    data, T, include_boundary=start_date is not None
+                )
+                if not data["time"]:
                     print(
                         f"  No new observations for {station_id} after "
                         f"{T:%Y-%m-%dT%H:%M}, skipping."
                     )
                     continue
-                data = {k: [v[i] for i in idx] for k, v in data.items()}
 
             if not data.get("time"):
                 print(f"  Empty data for {station_id} after filtering, skipping.")
